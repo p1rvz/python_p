@@ -108,9 +108,7 @@ echo ""
 echo "Executing: $HELM_CMD"
 echo ""
 
-eval "$HELM_CMD"
-
-rc=$?
+eval "$HELM_CMD" && rc=0 || rc=$?
 if [[ $rc -eq 0 ]]; then
   echo ""
   echo "$COMPONENT upgrade completed successfully."

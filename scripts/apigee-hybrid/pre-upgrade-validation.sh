@@ -67,6 +67,14 @@ validate_path() {
   current_major_minor=$(echo "$current" | grep -oP '^[0-9]+\.[0-9]+')
   target_major_minor=$(echo "$target" | grep -oP '^[0-9]+\.[0-9]+')
 
+  current_major=$(echo "$current_major_minor" | cut -d. -f1)
+  target_major=$(echo "$target_major_minor" | cut -d. -f1)
+
+  if [[ "$current_major" != "$target_major" ]]; then
+    echo "ERROR: Major version change detected ($current -> $target). Cross-major upgrades are not supported."
+    exit 1
+  fi
+
   current_minor=$(echo "$current_major_minor" | cut -d. -f2)
   target_minor=$(echo "$target_major_minor" | cut -d. -f2)
 

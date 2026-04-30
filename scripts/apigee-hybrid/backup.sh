@@ -116,6 +116,7 @@ backup_helm_values() {
   local releases
   releases=$(helm list -n "$ns" -q 2>/dev/null || true)
   releases="$releases $(helm list -n "${ns}-system" -q 2>/dev/null || true)"
+  releases=$(echo "$releases" | xargs)
 
   if [[ -z "$releases" ]]; then
     echo "WARNING: No Helm releases found in namespace '$ns' or '${ns}-system'"

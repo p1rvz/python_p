@@ -83,6 +83,10 @@ env:
   CLUSTER_NAME: ${{ inputs.cluster_name }}
   CLUSTER_REGION: ${{ inputs.cluster_region }}
   TARGET_VERSION: ${{ inputs.target_version }}
+  ENVIRONMENTS: ${{ inputs.environments }}
+  ENVIRONMENT_GROUPS: ${{ inputs.environment_groups }}
+  CERT_MANAGER_VERSION: ${{ inputs.cert_manager_version }}
+  DRY_RUN: ${{ inputs.dry_run }}
 
 permissions:
   contents: read
@@ -318,9 +322,8 @@ jobs:
 
       - name: Upgrade cert-manager
         run: |
-          CERT_MANAGER_VERSION="${{ inputs.cert_manager_version }}"
           DRY_RUN_FLAG=""
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
+          if [ "$DRY_RUN" = "true" ]; then
             DRY_RUN_FLAG="--dry-run"
           fi
 
@@ -342,11 +345,12 @@ jobs:
   # ---------------------------------------------------------------------------
   upgrade-crds:
     name: Upgrade Apigee CRDs
-    needs: [upgrade-cert-manager, download-charts]
+    needs: [upgrade-cert-manager, download-charts, backup]
     if: |
       always() &&
       needs.download-charts.result == 'success' &&
-      (needs.upgrade-cert-manager.result == 'success' || needs.upgrade-cert-manager.result == 'skipped')
+      (needs.upgrade-cert-manager.result == 'success' || needs.upgrade-cert-manager.result == 'skipped') &&
+      (needs.backup.result == 'success' || needs.backup.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -388,7 +392,7 @@ jobs:
       - name: Upgrade CRDs
         run: |
           DRY_RUN_FLAG=""
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
+          if [ "$DRY_RUN" = "true" ]; then
             DRY_RUN_FLAG="--dry-run=client"
             echo "::warning::DRY RUN - CRDs will not be applied"
           fi
@@ -447,7 +451,7 @@ jobs:
             --namespace "$APIGEE_NAMESPACE" \
             --charts-home "/tmp/apigee-helm-charts" \
             --overrides "config/apigee-hybrid/overrides.yaml" \
-            --dry-run "${{ inputs.dry_run }}"
+            --dry-run "$DRY_RUN"
 
       - name: Wait for operator readiness
         if: inputs.dry_run == false
@@ -504,7 +508,7 @@ jobs:
             --namespace "$APIGEE_NAMESPACE" \
             --charts-home "/tmp/apigee-helm-charts" \
             --overrides "config/apigee-hybrid/overrides.yaml" \
-            --dry-run "${{ inputs.dry_run }}"
+            --dry-run "$DRY_RUN"
 
       - name: Wait for Cassandra readiness
         if: inputs.dry_run == false
@@ -562,7 +566,7 @@ jobs:
             --namespace "$APIGEE_NAMESPACE" \
             --charts-home "/tmp/apigee-helm-charts" \
             --overrides "config/apigee-hybrid/overrides.yaml" \
-            --dry-run "${{ inputs.dry_run }}"
+            --dry-run "$DRY_RUN"
 
   upgrade-redis:
     name: Upgrade apigee-redis
@@ -612,7 +616,7 @@ jobs:
             --namespace "$APIGEE_NAMESPACE" \
             --charts-home "/tmp/apigee-helm-charts" \
             --overrides "config/apigee-hybrid/overrides.yaml" \
-            --dry-run "${{ inputs.dry_run }}"
+            --dry-run "$DRY_RUN"
 
   upgrade-ingress-manager:
     name: Upgrade apigee-ingress-manager
@@ -662,7 +666,7 @@ jobs:
             --namespace "$APIGEE_NAMESPACE" \
             --charts-home "/tmp/apigee-helm-charts" \
             --overrides "config/apigee-hybrid/overrides.yaml" \
-            --dry-run "${{ inputs.dry_run }}"
+            --dry-run "$DRY_RUN"
 
   upgrade-org:
     name: Upgrade apigee-org
@@ -712,7 +716,7 @@ jobs:
             --namespace "$APIGEE_NAMESPACE" \
             --charts-home "/tmp/apigee-helm-charts" \
             --overrides "config/apigee-hybrid/overrides.yaml" \
-            --dry-run "${{ inputs.dry_run }}"
+            --dry-run "$DRY_RUN"
 
       - name: Wait for org components
         if: inputs.dry_run == false
@@ -738,13 +742,13 @@ jobs:
       - name: Convert inputs to JSON arrays
         id: set
         run: |
-          env_json=$(echo '${{ inputs.environments }}' \
+          env_json=$(echo "$ENVIRONMENTS" \
             | tr ',' '\n' \
             | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' \
             | jq -R -s -c 'split("\n") | map(select(length > 0))')
           echo "env_matrix=$env_json" >> "$GITHUB_OUTPUT"
 
-          envgroup_json=$(echo '${{ inputs.environment_groups }}' \
+          envgroup_json=$(echo "$ENVIRONMENT_GROUPS" \
             | tr ',' '\n' \
             | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' \
             | jq -R -s -c 'split("\n") | map(select(length > 0))')
@@ -804,7 +808,7 @@ jobs:
             --overrides "config/apigee-hybrid/overrides.yaml" \
             --release-name "apigee-env-${{ matrix.environment }}" \
             --set "env=${{ matrix.environment }}" \
-            --dry-run "${{ inputs.dry_run }}"
+            --dry-run "$DRY_RUN"
 
       - name: Wait for environment runtime
         if: inputs.dry_run == false
@@ -869,7 +873,7 @@ jobs:
             --overrides "config/apigee-hybrid/overrides.yaml" \
             --release-name "apigee-virtualhost-${{ matrix.env_group }}" \
             --set "envgroup=${{ matrix.env_group }}" \
-            --dry-run "${{ inputs.dry_run }}"
+            --dry-run "$DRY_RUN"
 
   # ---------------------------------------------------------------------------
   # Stage 6: Post-Upgrade Validation
@@ -988,5 +992,5 @@ jobs:
           chmod +x scripts/apigee-hybrid/rollback.sh
           scripts/apigee-hybrid/rollback.sh \
             --namespace "$APIGEE_NAMESPACE" \
-            --environments "${{ inputs.environments }}" \
-            --env-groups "${{ inputs.environment_groups }}"
+            --environments "$ENVIRONMENTS" \
+            --env-groups "$ENVIRONMENT_GROUPS"
