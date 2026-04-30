@@ -1,0 +1,112 @@
+###############################################################################
+# Apigee Hybrid Overrides Template
+#
+# Copy this file and fill in values specific to your environment.
+# This file is passed to Helm as --values during component upgrades.
+#
+# Reference: https://cloud.google.com/apigee/docs/hybrid/v1.15/helm-reference
+###############################################################################
+
+# -- GCP project and Apigee org configuration --
+gcp:
+  projectID: "YOUR_GCP_PROJECT_ID"
+  region: "YOUR_GCP_REGION"
+
+org: "YOUR_APIGEE_ORG"
+
+# -- Kubernetes cluster info --
+k8sCluster:
+  name: "YOUR_CLUSTER_NAME"
+  region: "YOUR_CLUSTER_REGION"
+
+# -- Cassandra configuration --
+cassandra:
+  hostNetwork: false
+  replicaCount: 3
+  storage:
+    capacity: "500Gi"
+  resources:
+    requests:
+      cpu: "7"
+      memory: "15Gi"
+  # backup:
+  #   enabled: true
+  #   schedule: "0 2 * * *"
+  #   dbStorageBucket: "gs://YOUR_BUCKET/cassandra-backup"
+
+# -- Ingress --
+ingressGateways:
+  - name: "apigee-ingress"
+    replicaCountMin: 2
+    replicaCountMax: 10
+    svcType: "LoadBalancer"
+    # svcAnnotations:
+    #   cloud.google.com/load-balancer-type: "Internal"
+
+# -- Virtual hosts (TLS) --
+# virtualhosts:
+#   - name: "default-group"
+#     selector:
+#       app: apigee-ingressgateway
+#     sslCertPath: "./certs/tls.crt"
+#     sslKeyPath: "./certs/tls.key"
+
+# -- Runtime --
+runtime:
+  replicaCountMin: 2
+  replicaCountMax: 10
+  resources:
+    requests:
+      cpu: "2"
+      memory: "4Gi"
+    limits:
+      cpu: "4"
+      memory: "8Gi"
+
+# -- Synchronizer --
+synchronizer:
+  replicaCountMin: 2
+  replicaCountMax: 5
+
+# -- MART --
+mart:
+  replicaCountMin: 2
+  replicaCountMax: 5
+
+# -- UDCA --
+udca:
+  replicaCountMin: 2
+  replicaCountMax: 5
+
+# -- Logger (Apigee telemetry) --
+logger:
+  enabled: true
+
+# -- Metrics (Apigee telemetry) --
+metrics:
+  enabled: true
+
+# -- Service accounts --
+# Use Workload Identity Federation (recommended) or key files.
+# Uncomment and adjust if using key files:
+#
+# serviceAccountPaths:
+#   runtime: "./sa/runtime-sa.json"
+#   synchronizer: "./sa/synchronizer-sa.json"
+#   udca: "./sa/udca-sa.json"
+#   mart: "./sa/mart-sa.json"
+#   cassandra: "./sa/cassandra-sa.json"
+#   logger: "./sa/logger-sa.json"
+#   metrics: "./sa/metrics-sa.json"
+#   watcher: "./sa/watcher-sa.json"
+
+# -- Environment configuration --
+# Environments are upgraded individually via the pipeline.
+# Each environment uses a separate Helm release.
+#
+# envs:
+#   - name: "dev"
+#     serviceAccountPaths:
+#       runtime: "./sa/runtime-sa.json"
+#       synchronizer: "./sa/synchronizer-sa.json"
+#       udca: "./sa/udca-sa.json"

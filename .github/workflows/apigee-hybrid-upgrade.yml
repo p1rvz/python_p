@@ -1,0 +1,992 @@
+###############################################################################
+# Apigee Hybrid Upgrade Pipeline
+#
+# Automates the upgrade of Apigee hybrid runtime components using Helm.
+# Follows Google's recommended upgrade order:
+#   1. Pre-upgrade validation
+#   2. Backup (Cassandra + Helm charts)
+#   3. Download new Helm charts
+#   4. Upgrade cert-manager (if needed)
+#   5. Upgrade CRDs
+#   6. Upgrade components (operator -> datastore -> telemetry -> redis ->
+#      ingress-manager -> org -> env -> virtualhost)
+#   7. Post-upgrade validation
+#
+# Trigger: manual dispatch with configurable parameters.
+###############################################################################
+
+name: Apigee Hybrid Upgrade
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_version:
+        description: "Target Apigee hybrid version (e.g. 1.14, 1.15, 1.16)"
+        required: true
+        type: string
+      gcp_project_id:
+        description: "GCP project ID hosting the Apigee organization"
+        required: true
+        type: string
+      apigee_org:
+        description: "Apigee organization name"
+        required: true
+        type: string
+      cluster_name:
+        description: "GKE cluster name"
+        required: true
+        type: string
+      cluster_region:
+        description: "GKE cluster region (e.g. us-central1)"
+        required: true
+        type: string
+      apigee_namespace:
+        description: "Kubernetes namespace for Apigee components"
+        required: false
+        default: "apigee"
+        type: string
+      environments:
+        description: "Comma-separated list of Apigee environments (e.g. dev,staging,prod)"
+        required: true
+        type: string
+      environment_groups:
+        description: "Comma-separated list of environment groups (e.g. default-group)"
+        required: true
+        type: string
+      upgrade_cert_manager:
+        description: "Upgrade cert-manager before Apigee components?"
+        required: false
+        default: false
+        type: boolean
+      cert_manager_version:
+        description: "Target cert-manager version (e.g. v1.17.2)"
+        required: false
+        default: "v1.17.2"
+        type: string
+      dry_run:
+        description: "Perform a dry-run (no actual upgrades applied)"
+        required: false
+        default: true
+        type: boolean
+      skip_backup:
+        description: "Skip Cassandra backup (not recommended for production)"
+        required: false
+        default: false
+        type: boolean
+
+env:
+  HELM_VERSION: "3.14.2"
+  KUBECTL_VERSION: "1.29.0"
+  APIGEE_NAMESPACE: ${{ inputs.apigee_namespace }}
+  GCP_PROJECT_ID: ${{ inputs.gcp_project_id }}
+  APIGEE_ORG: ${{ inputs.apigee_org }}
+  CLUSTER_NAME: ${{ inputs.cluster_name }}
+  CLUSTER_REGION: ${{ inputs.cluster_region }}
+  TARGET_VERSION: ${{ inputs.target_version }}
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Stage 1: Pre-Upgrade Validation
+  # ---------------------------------------------------------------------------
+  pre-upgrade-validation:
+    name: Pre-Upgrade Validation
+    runs-on: ubuntu-latest
+    outputs:
+      current_version: ${{ steps.detect_version.outputs.current_version }}
+      upgrade_path_valid: ${{ steps.validate_path.outputs.valid }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+
+      - name: Install kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: "v${{ env.KUBECTL_VERSION }}"
+
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: "v${{ env.HELM_VERSION }}"
+
+      - name: Get GKE credentials
+        run: |
+          gcloud container clusters get-credentials "$CLUSTER_NAME" \
+            --region "$CLUSTER_REGION" \
+            --project "$GCP_PROJECT_ID"
+
+      - name: Detect current Apigee hybrid version
+        id: detect_version
+        run: |
+          chmod +x scripts/apigee-hybrid/pre-upgrade-validation.sh
+          CURRENT=$(scripts/apigee-hybrid/pre-upgrade-validation.sh detect-version \
+            --namespace "$APIGEE_NAMESPACE")
+          echo "current_version=$CURRENT" >> "$GITHUB_OUTPUT"
+          echo "::notice::Current Apigee hybrid version: $CURRENT"
+
+      - name: Validate upgrade path
+        id: validate_path
+        run: |
+          chmod +x scripts/apigee-hybrid/pre-upgrade-validation.sh
+          scripts/apigee-hybrid/pre-upgrade-validation.sh validate-path \
+            --current "${{ steps.detect_version.outputs.current_version }}" \
+            --target "$TARGET_VERSION"
+          echo "valid=true" >> "$GITHUB_OUTPUT"
+
+      - name: Check prerequisites
+        run: |
+          scripts/apigee-hybrid/pre-upgrade-validation.sh check-prerequisites \
+            --namespace "$APIGEE_NAMESPACE" \
+            --target "$TARGET_VERSION"
+
+      - name: Cluster health check
+        run: |
+          scripts/apigee-hybrid/pre-upgrade-validation.sh cluster-health \
+            --namespace "$APIGEE_NAMESPACE"
+
+  # ---------------------------------------------------------------------------
+  # Stage 2: Backup
+  # ---------------------------------------------------------------------------
+  backup:
+    name: Backup Cassandra & Helm Charts
+    needs: pre-upgrade-validation
+    if: inputs.skip_backup == false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+
+      - name: Install kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: "v${{ env.KUBECTL_VERSION }}"
+
+      - name: Get GKE credentials
+        run: |
+          gcloud container clusters get-credentials "$CLUSTER_NAME" \
+            --region "$CLUSTER_REGION" \
+            --project "$GCP_PROJECT_ID"
+
+      - name: Backup Cassandra
+        run: |
+          chmod +x scripts/apigee-hybrid/backup.sh
+          scripts/apigee-hybrid/backup.sh cassandra \
+            --namespace "$APIGEE_NAMESPACE" \
+            --project "$GCP_PROJECT_ID"
+
+      - name: Backup current Helm chart values
+        run: |
+          scripts/apigee-hybrid/backup.sh helm-values \
+            --namespace "$APIGEE_NAMESPACE"
+
+      - name: Upload backup artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: apigee-backup-${{ github.run_id }}
+          path: /tmp/apigee-backup/
+          retention-days: 30
+
+  # ---------------------------------------------------------------------------
+  # Stage 3: Download New Helm Charts
+  # ---------------------------------------------------------------------------
+  download-charts:
+    name: Download Helm Charts v${{ inputs.target_version }}
+    needs: pre-upgrade-validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: "v${{ env.HELM_VERSION }}"
+
+      - name: Pull Apigee Helm charts
+        run: |
+          export APIGEE_HELM_CHARTS_HOME="/tmp/apigee-helm-charts"
+          mkdir -p "$APIGEE_HELM_CHARTS_HOME"
+
+          CHARTS=(
+            "apigee-operator"
+            "apigee-datastore"
+            "apigee-telemetry"
+            "apigee-redis"
+            "apigee-ingress-manager"
+            "apigee-org"
+            "apigee-env"
+            "apigee-virtualhost"
+          )
+
+          for chart in "${CHARTS[@]}"; do
+            echo "::group::Pulling $chart"
+            helm pull "oci://us-docker.pkg.dev/apigee-release/apigee-hybrid-helm-charts/$chart" \
+              --version "$TARGET_VERSION" \
+              --untar \
+              --untardir "$APIGEE_HELM_CHARTS_HOME"
+            echo "::endgroup::"
+          done
+
+          echo "Downloaded charts:"
+          ls -la "$APIGEE_HELM_CHARTS_HOME/"
+
+      - name: Upload Helm charts artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apigee-helm-charts-${{ inputs.target_version }}
+          path: /tmp/apigee-helm-charts/
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # Stage 4: Upgrade cert-manager (optional)
+  # ---------------------------------------------------------------------------
+  upgrade-cert-manager:
+    name: Upgrade cert-manager
+    needs: [backup, download-charts]
+    if: |
+      always() &&
+      inputs.upgrade_cert_manager == true &&
+      needs.download-charts.result == 'success' &&
+      (needs.backup.result == 'success' || needs.backup.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+
+      - name: Install kubectl & Helm
+        uses: azure/setup-kubectl@v4
+        with:
+          version: "v${{ env.KUBECTL_VERSION }}"
+
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: "v${{ env.HELM_VERSION }}"
+
+      - name: Get GKE credentials
+        run: |
+          gcloud container clusters get-credentials "$CLUSTER_NAME" \
+            --region "$CLUSTER_REGION" \
+            --project "$GCP_PROJECT_ID"
+
+      - name: Upgrade cert-manager
+        run: |
+          CERT_MANAGER_VERSION="${{ inputs.cert_manager_version }}"
+          DRY_RUN_FLAG=""
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            DRY_RUN_FLAG="--dry-run"
+          fi
+
+          helm repo add jetstack https://charts.jetstack.io
+          helm repo update
+
+          helm upgrade cert-manager jetstack/cert-manager \
+            --namespace cert-manager \
+            --version "$CERT_MANAGER_VERSION" \
+            --set crds.enabled=true \
+            --wait \
+            --timeout 10m \
+            $DRY_RUN_FLAG
+
+          echo "::notice::cert-manager upgraded to $CERT_MANAGER_VERSION"
+
+  # ---------------------------------------------------------------------------
+  # Stage 5: Upgrade Apigee Components
+  # ---------------------------------------------------------------------------
+  upgrade-crds:
+    name: Upgrade Apigee CRDs
+    needs: [upgrade-cert-manager, download-charts]
+    if: |
+      always() &&
+      needs.download-charts.result == 'success' &&
+      (needs.upgrade-cert-manager.result == 'success' || needs.upgrade-cert-manager.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+
+      - name: Install kubectl & Helm
+        uses: azure/setup-kubectl@v4
+        with:
+          version: "v${{ env.KUBECTL_VERSION }}"
+
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: "v${{ env.HELM_VERSION }}"
+
+      - name: Get GKE credentials
+        run: |
+          gcloud container clusters get-credentials "$CLUSTER_NAME" \
+            --region "$CLUSTER_REGION" \
+            --project "$GCP_PROJECT_ID"
+
+      - name: Download Helm charts
+        uses: actions/download-artifact@v4
+        with:
+          name: apigee-helm-charts-${{ inputs.target_version }}
+          path: /tmp/apigee-helm-charts/
+
+      - name: Upgrade CRDs
+        run: |
+          DRY_RUN_FLAG=""
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            DRY_RUN_FLAG="--dry-run=client"
+            echo "::warning::DRY RUN - CRDs will not be applied"
+          fi
+
+          kubectl apply -f /tmp/apigee-helm-charts/apigee-operator/etc/crds/ \
+            $DRY_RUN_FLAG
+
+          echo "::notice::Apigee CRDs upgraded"
+
+  upgrade-operator:
+    name: Upgrade apigee-operator
+    needs: upgrade-crds
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+
+      - name: Install kubectl & Helm
+        uses: azure/setup-kubectl@v4
+        with:
+          version: "v${{ env.KUBECTL_VERSION }}"
+
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: "v${{ env.HELM_VERSION }}"
+
+      - name: Get GKE credentials
+        run: |
+          gcloud container clusters get-credentials "$CLUSTER_NAME" \
+            --region "$CLUSTER_REGION" \
+            --project "$GCP_PROJECT_ID"
+
+      - name: Download Helm charts
+        uses: actions/download-artifact@v4
+        with:
+          name: apigee-helm-charts-${{ inputs.target_version }}
+          path: /tmp/apigee-helm-charts/
+
+      - name: Upgrade apigee-operator
+        run: |
+          chmod +x scripts/apigee-hybrid/upgrade-component.sh
+          scripts/apigee-hybrid/upgrade-component.sh \
+            --component "apigee-operator" \
+            --namespace "$APIGEE_NAMESPACE" \
+            --charts-home "/tmp/apigee-helm-charts" \
+            --overrides "config/apigee-hybrid/overrides.yaml" \
+            --dry-run "${{ inputs.dry_run }}"
+
+      - name: Wait for operator readiness
+        if: inputs.dry_run == false
+        run: |
+          kubectl rollout status deployment apigee-controller-manager \
+            -n "$APIGEE_NAMESPACE-system" \
+            --timeout=300s
+
+  upgrade-datastore:
+    name: Upgrade apigee-datastore
+    needs: upgrade-operator
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+
+      - name: Install kubectl & Helm
+        uses: azure/setup-kubectl@v4
+        with:
+          version: "v${{ env.KUBECTL_VERSION }}"
+
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: "v${{ env.HELM_VERSION }}"
+
+      - name: Get GKE credentials
+        run: |
+          gcloud container clusters get-credentials "$CLUSTER_NAME" \
+            --region "$CLUSTER_REGION" \
+            --project "$GCP_PROJECT_ID"
+
+      - name: Download Helm charts
+        uses: actions/download-artifact@v4
+        with:
+          name: apigee-helm-charts-${{ inputs.target_version }}
+          path: /tmp/apigee-helm-charts/
+
+      - name: Upgrade apigee-datastore
+        run: |
+          scripts/apigee-hybrid/upgrade-component.sh \
+            --component "apigee-datastore" \
+            --namespace "$APIGEE_NAMESPACE" \
+            --charts-home "/tmp/apigee-helm-charts" \
+            --overrides "config/apigee-hybrid/overrides.yaml" \
+            --dry-run "${{ inputs.dry_run }}"
+
+      - name: Wait for Cassandra readiness
+        if: inputs.dry_run == false
+        run: |
+          kubectl rollout status statefulset \
+            -l app=apigee-cassandra \
+            -n "$APIGEE_NAMESPACE" \
+            --timeout=600s
+
+  upgrade-telemetry:
+    name: Upgrade apigee-telemetry
+    needs: upgrade-datastore
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+
+      - name: Install kubectl & Helm
+        uses: azure/setup-kubectl@v4
+        with:
+          version: "v${{ env.KUBECTL_VERSION }}"
+
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: "v${{ env.HELM_VERSION }}"
+
+      - name: Get GKE credentials
+        run: |
+          gcloud container clusters get-credentials "$CLUSTER_NAME" \
+            --region "$CLUSTER_REGION" \
+            --project "$GCP_PROJECT_ID"
+
+      - name: Download Helm charts
+        uses: actions/download-artifact@v4
+        with:
+          name: apigee-helm-charts-${{ inputs.target_version }}
+          path: /tmp/apigee-helm-charts/
+
+      - name: Upgrade apigee-telemetry
+        run: |
+          scripts/apigee-hybrid/upgrade-component.sh \
+            --component "apigee-telemetry" \
+            --namespace "$APIGEE_NAMESPACE" \
+            --charts-home "/tmp/apigee-helm-charts" \
+            --overrides "config/apigee-hybrid/overrides.yaml" \
+            --dry-run "${{ inputs.dry_run }}"
+
+  upgrade-redis:
+    name: Upgrade apigee-redis
+    needs: upgrade-telemetry
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+
+      - name: Install kubectl & Helm
+        uses: azure/setup-kubectl@v4
+        with:
+          version: "v${{ env.KUBECTL_VERSION }}"
+
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: "v${{ env.HELM_VERSION }}"
+
+      - name: Get GKE credentials
+        run: |
+          gcloud container clusters get-credentials "$CLUSTER_NAME" \
+            --region "$CLUSTER_REGION" \
+            --project "$GCP_PROJECT_ID"
+
+      - name: Download Helm charts
+        uses: actions/download-artifact@v4
+        with:
+          name: apigee-helm-charts-${{ inputs.target_version }}
+          path: /tmp/apigee-helm-charts/
+
+      - name: Upgrade apigee-redis
+        run: |
+          scripts/apigee-hybrid/upgrade-component.sh \
+            --component "apigee-redis" \
+            --namespace "$APIGEE_NAMESPACE" \
+            --charts-home "/tmp/apigee-helm-charts" \
+            --overrides "config/apigee-hybrid/overrides.yaml" \
+            --dry-run "${{ inputs.dry_run }}"
+
+  upgrade-ingress-manager:
+    name: Upgrade apigee-ingress-manager
+    needs: upgrade-redis
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+
+      - name: Install kubectl & Helm
+        uses: azure/setup-kubectl@v4
+        with:
+          version: "v${{ env.KUBECTL_VERSION }}"
+
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: "v${{ env.HELM_VERSION }}"
+
+      - name: Get GKE credentials
+        run: |
+          gcloud container clusters get-credentials "$CLUSTER_NAME" \
+            --region "$CLUSTER_REGION" \
+            --project "$GCP_PROJECT_ID"
+
+      - name: Download Helm charts
+        uses: actions/download-artifact@v4
+        with:
+          name: apigee-helm-charts-${{ inputs.target_version }}
+          path: /tmp/apigee-helm-charts/
+
+      - name: Upgrade apigee-ingress-manager
+        run: |
+          scripts/apigee-hybrid/upgrade-component.sh \
+            --component "apigee-ingress-manager" \
+            --namespace "$APIGEE_NAMESPACE" \
+            --charts-home "/tmp/apigee-helm-charts" \
+            --overrides "config/apigee-hybrid/overrides.yaml" \
+            --dry-run "${{ inputs.dry_run }}"
+
+  upgrade-org:
+    name: Upgrade apigee-org
+    needs: upgrade-ingress-manager
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+
+      - name: Install kubectl & Helm
+        uses: azure/setup-kubectl@v4
+        with:
+          version: "v${{ env.KUBECTL_VERSION }}"
+
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: "v${{ env.HELM_VERSION }}"
+
+      - name: Get GKE credentials
+        run: |
+          gcloud container clusters get-credentials "$CLUSTER_NAME" \
+            --region "$CLUSTER_REGION" \
+            --project "$GCP_PROJECT_ID"
+
+      - name: Download Helm charts
+        uses: actions/download-artifact@v4
+        with:
+          name: apigee-helm-charts-${{ inputs.target_version }}
+          path: /tmp/apigee-helm-charts/
+
+      - name: Upgrade apigee-org
+        run: |
+          scripts/apigee-hybrid/upgrade-component.sh \
+            --component "apigee-org" \
+            --namespace "$APIGEE_NAMESPACE" \
+            --charts-home "/tmp/apigee-helm-charts" \
+            --overrides "config/apigee-hybrid/overrides.yaml" \
+            --dry-run "${{ inputs.dry_run }}"
+
+      - name: Wait for org components
+        if: inputs.dry_run == false
+        run: |
+          echo "Waiting for MART, Watcher, and UDCA pods..."
+          kubectl rollout status deployment \
+            -l app=apigee-mart \
+            -n "$APIGEE_NAMESPACE" \
+            --timeout=300s || true
+          kubectl rollout status deployment \
+            -l app=apigee-watcher \
+            -n "$APIGEE_NAMESPACE" \
+            --timeout=300s || true
+
+  prepare-matrix:
+    name: Prepare environment matrix
+    needs: upgrade-org
+    runs-on: ubuntu-latest
+    outputs:
+      env_matrix: ${{ steps.set.outputs.env_matrix }}
+      envgroup_matrix: ${{ steps.set.outputs.envgroup_matrix }}
+    steps:
+      - name: Convert inputs to JSON arrays
+        id: set
+        run: |
+          env_json=$(echo '${{ inputs.environments }}' \
+            | tr ',' '\n' \
+            | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' \
+            | jq -R -s -c 'split("\n") | map(select(length > 0))')
+          echo "env_matrix=$env_json" >> "$GITHUB_OUTPUT"
+
+          envgroup_json=$(echo '${{ inputs.environment_groups }}' \
+            | tr ',' '\n' \
+            | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' \
+            | jq -R -s -c 'split("\n") | map(select(length > 0))')
+          echo "envgroup_matrix=$envgroup_json" >> "$GITHUB_OUTPUT"
+
+  upgrade-environments:
+    name: Upgrade apigee-env (${{ matrix.environment }})
+    needs: prepare-matrix
+    runs-on: ubuntu-latest
+    strategy:
+      max-parallel: 1
+      matrix:
+        environment: ${{ fromJson(needs.prepare-matrix.outputs.env_matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+
+      - name: Install kubectl & Helm
+        uses: azure/setup-kubectl@v4
+        with:
+          version: "v${{ env.KUBECTL_VERSION }}"
+
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: "v${{ env.HELM_VERSION }}"
+
+      - name: Get GKE credentials
+        run: |
+          gcloud container clusters get-credentials "$CLUSTER_NAME" \
+            --region "$CLUSTER_REGION" \
+            --project "$GCP_PROJECT_ID"
+
+      - name: Download Helm charts
+        uses: actions/download-artifact@v4
+        with:
+          name: apigee-helm-charts-${{ inputs.target_version }}
+          path: /tmp/apigee-helm-charts/
+
+      - name: Upgrade apigee-env for ${{ matrix.environment }}
+        run: |
+          scripts/apigee-hybrid/upgrade-component.sh \
+            --component "apigee-env" \
+            --namespace "$APIGEE_NAMESPACE" \
+            --charts-home "/tmp/apigee-helm-charts" \
+            --overrides "config/apigee-hybrid/overrides.yaml" \
+            --release-name "apigee-env-${{ matrix.environment }}" \
+            --set "env=${{ matrix.environment }}" \
+            --dry-run "${{ inputs.dry_run }}"
+
+      - name: Wait for environment runtime
+        if: inputs.dry_run == false
+        run: |
+          echo "Waiting for runtime pods in env: ${{ matrix.environment }}..."
+          kubectl rollout status deployment \
+            -l app=apigee-runtime,env=${{ matrix.environment }} \
+            -n "$APIGEE_NAMESPACE" \
+            --timeout=600s || true
+
+  upgrade-virtualhosts:
+    name: Upgrade apigee-virtualhost (${{ matrix.env_group }})
+    needs: [upgrade-environments, prepare-matrix]
+    runs-on: ubuntu-latest
+    strategy:
+      max-parallel: 1
+      matrix:
+        env_group: ${{ fromJson(needs.prepare-matrix.outputs.envgroup_matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+
+      - name: Install kubectl & Helm
+        uses: azure/setup-kubectl@v4
+        with:
+          version: "v${{ env.KUBECTL_VERSION }}"
+
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: "v${{ env.HELM_VERSION }}"
+
+      - name: Get GKE credentials
+        run: |
+          gcloud container clusters get-credentials "$CLUSTER_NAME" \
+            --region "$CLUSTER_REGION" \
+            --project "$GCP_PROJECT_ID"
+
+      - name: Download Helm charts
+        uses: actions/download-artifact@v4
+        with:
+          name: apigee-helm-charts-${{ inputs.target_version }}
+          path: /tmp/apigee-helm-charts/
+
+      - name: Upgrade apigee-virtualhost for ${{ matrix.env_group }}
+        run: |
+          scripts/apigee-hybrid/upgrade-component.sh \
+            --component "apigee-virtualhost" \
+            --namespace "$APIGEE_NAMESPACE" \
+            --charts-home "/tmp/apigee-helm-charts" \
+            --overrides "config/apigee-hybrid/overrides.yaml" \
+            --release-name "apigee-virtualhost-${{ matrix.env_group }}" \
+            --set "envgroup=${{ matrix.env_group }}" \
+            --dry-run "${{ inputs.dry_run }}"
+
+  # ---------------------------------------------------------------------------
+  # Stage 6: Post-Upgrade Validation
+  # ---------------------------------------------------------------------------
+  post-upgrade-validation:
+    name: Post-Upgrade Validation
+    needs:
+      - upgrade-environments
+      - upgrade-virtualhosts
+    if: inputs.dry_run == false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+
+      - name: Install kubectl & Helm
+        uses: azure/setup-kubectl@v4
+        with:
+          version: "v${{ env.KUBECTL_VERSION }}"
+
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: "v${{ env.HELM_VERSION }}"
+
+      - name: Get GKE credentials
+        run: |
+          gcloud container clusters get-credentials "$CLUSTER_NAME" \
+            --region "$CLUSTER_REGION" \
+            --project "$GCP_PROJECT_ID"
+
+      - name: Validate upgraded version
+        run: |
+          chmod +x scripts/apigee-hybrid/post-upgrade-validation.sh
+          scripts/apigee-hybrid/post-upgrade-validation.sh verify-version \
+            --namespace "$APIGEE_NAMESPACE" \
+            --expected "$TARGET_VERSION"
+
+      - name: Validate all components healthy
+        run: |
+          scripts/apigee-hybrid/post-upgrade-validation.sh component-health \
+            --namespace "$APIGEE_NAMESPACE"
+
+      - name: Validate API proxy connectivity
+        run: |
+          scripts/apigee-hybrid/post-upgrade-validation.sh api-connectivity \
+            --namespace "$APIGEE_NAMESPACE" \
+            --org "$APIGEE_ORG"
+
+      - name: Generate upgrade report
+        run: |
+          scripts/apigee-hybrid/post-upgrade-validation.sh generate-report \
+            --namespace "$APIGEE_NAMESPACE" \
+            --target "$TARGET_VERSION"
+
+  # ---------------------------------------------------------------------------
+  # Rollback (manual trigger only — runs if upgrade fails)
+  # ---------------------------------------------------------------------------
+  rollback:
+    name: Rollback (on failure)
+    needs:
+      - upgrade-operator
+      - upgrade-datastore
+      - upgrade-telemetry
+      - upgrade-redis
+      - upgrade-ingress-manager
+      - upgrade-org
+      - upgrade-environments
+      - upgrade-virtualhosts
+    if: failure() && inputs.dry_run == false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+
+      - name: Install kubectl & Helm
+        uses: azure/setup-kubectl@v4
+        with:
+          version: "v${{ env.KUBECTL_VERSION }}"
+
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: "v${{ env.HELM_VERSION }}"
+
+      - name: Get GKE credentials
+        run: |
+          gcloud container clusters get-credentials "$CLUSTER_NAME" \
+            --region "$CLUSTER_REGION" \
+            --project "$GCP_PROJECT_ID"
+
+      - name: Rollback Helm releases
+        run: |
+          chmod +x scripts/apigee-hybrid/rollback.sh
+          scripts/apigee-hybrid/rollback.sh \
+            --namespace "$APIGEE_NAMESPACE" \
+            --environments "${{ inputs.environments }}" \
+            --env-groups "${{ inputs.environment_groups }}"
